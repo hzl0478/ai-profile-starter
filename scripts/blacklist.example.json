@@ -1,0 +1,5 @@
+{
+  "_note": "Copy this file OUTSIDE all synced Git repositories (e.g. ~/.privacy-blacklist.local.json) and fill in your personal sensitive terms. Never commit real sensitive terms into any repository.",
+  "common": [],
+  "public_only": []
+}
