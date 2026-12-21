@@ -23,7 +23,7 @@ You are reading the personal AI profile repository of **`[Your Alias]`**. Follow
 - **Primary Workstation Agent**:
   - Pull or inspect remote `main` and `02-memory/inbox/` before pushing updates.
   - After editing `00-core/*`, run `scripts/build_exports.py` to refresh `exports/web-chat-prompt.md`.
-  - Before every push, run `scripts/check_privacy.py --mode private --require-blacklist`.
+  - Before every push, run `python scripts/check_privacy.py --target . --mode private --blacklist "<path-to-local-blacklist.json>" --require-blacklist`.
 
 ## 3. Hard Privacy Rule
 Never write passwords, API keys/PATs, ID/bank numbers, others' private data, or confidential work materials into this repository. Follow `01-rules/privacy-redlines.md`.

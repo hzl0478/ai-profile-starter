@@ -49,7 +49,7 @@ class BuildExportsTests(unittest.TestCase):
 
     def test_cli_writes_file_and_check_mode_detects_drift(self):
         with tempfile.TemporaryDirectory() as d:
-            root = self._make_repo(Path(d), "我是 HZL。", "简体中文优先。")
+            root = self._make_repo(Path(d), "我是 Alice。", "简体中文优先。")
             self.assertEqual(build_exports.main(["--repo-root", str(root)]), 0)
             out_path = root / "exports" / "web-chat-prompt.md"
             self.assertTrue(out_path.exists())

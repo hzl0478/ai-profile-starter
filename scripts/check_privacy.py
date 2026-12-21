@@ -25,7 +25,12 @@ TEXT_EXTENSIONS = {
     ".v",
     ".sv",
     ".csv",
+    ".env",
 }
+
+SENSITIVE_FILE_EXTENSIONS = {".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"}
+
+SENSITIVE_FILE_NAMES = {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
 
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
 
@@ -39,7 +44,7 @@ BUILTIN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "secret_token",
         re.compile(
-            r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|"
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
             r"sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16})\b"
         ),
     ),
@@ -54,6 +59,10 @@ BUILTIN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "bank_card",
         re.compile(r"(?<!\d)(?:62\d{14,17}|4\d{15}|5[1-5]\d{14})(?!\d)"),
+    ),
+    (
+        "student_id",
+        re.compile(r"(?:学号|student[_\s-]?id)[^\d]{0,6}\d{9,10}", re.IGNORECASE),
     ),
 ]
 
@@ -91,8 +100,40 @@ def _should_skip_file(rel_posix: str) -> bool:
     return False
 
 
-def _mask_snippet(line_text: str, start: int, end: int) -> str:
-    masked = line_text[:start] + "[REDACTED]" + line_text[end:]
+def _is_sensitive_filename(path: Path) -> bool:
+    name_lower = path.name.lower()
+    if path.suffix.lower() in SENSITIVE_FILE_EXTENSIONS:
+        return True
+    if name_lower in SENSITIVE_FILE_NAMES:
+        return True
+    return any(name_lower.startswith(base + ".") for base in SENSITIVE_FILE_NAMES)
+
+
+def _is_scannable_text_file(path: Path) -> bool:
+    name_lower = path.name.lower()
+    if name_lower == ".env" or name_lower.startswith(".env."):
+        return True
+    return path.suffix.lower() in TEXT_EXTENSIONS
+
+
+def _compile_blacklist_pattern(term: str) -> re.Pattern[str]:
+    """Compile a case-insensitive regex for term that also matches single/double backslash path variants."""
+    if "\\" in term or "/" in term:
+        parts = [re.escape(p) for p in re.split(r"[\\/]+", term)]
+        return re.compile(r"[\\/]+".join(parts), re.IGNORECASE)
+    return re.compile(re.escape(term), re.IGNORECASE)
+
+
+def _redact_line(
+    raw_line: str,
+    term_patterns: list[tuple[str, re.Pattern[str]]],
+) -> str:
+    """Redact ALL matching built-in secrets and blacklist terms on a line before returning a snippet."""
+    masked = raw_line
+    for _, pattern in BUILTIN_PATTERNS:
+        masked = pattern.sub("[REDACTED]", masked)
+    for _, pattern in term_patterns:
+        masked = pattern.sub("[REDACTED]", masked)
     compact = " ".join(masked.strip().split())
     return compact[:120]
 
@@ -103,7 +144,7 @@ def scan_directory(
     blacklist_path: Path | None = None,
     require_blacklist: bool = False,
 ) -> list[PrivacyFinding]:
-    """Scan all text files under target_dir for secret patterns and local blacklist terms."""
+    """Scan all text and sensitive files under target_dir for secret patterns and local blacklist terms."""
     if mode not in ("private", "public"):
         raise ValueError(f"Unsupported mode: {mode}")
 
@@ -120,12 +161,13 @@ def scan_directory(
     elif require_blacklist:
         raise FileNotFoundError("Required blacklist path was not provided.")
 
-    term_checks: list[tuple[str, str]] = [
-        ("blacklist:common", term.lower()) for term in blacklist["common"]
+    term_patterns: list[tuple[str, re.Pattern[str]]] = [
+        ("blacklist:common", _compile_blacklist_pattern(term)) for term in blacklist["common"]
     ]
     if mode == "public":
-        term_checks.extend(
-            ("blacklist:public_only", term.lower()) for term in blacklist["public_only"]
+        term_patterns.extend(
+            ("blacklist:public_only", _compile_blacklist_pattern(term))
+            for term in blacklist["public_only"]
         )
 
     findings: list[PrivacyFinding] = []
@@ -134,11 +176,23 @@ def scan_directory(
             continue
         if any(part in SKIP_DIRS for part in path.relative_to(target_dir).parts):
             continue
-        if path.suffix.lower() not in TEXT_EXTENSIONS:
-            continue
 
         rel_posix = path.relative_to(target_dir).as_posix()
         if _should_skip_file(rel_posix):
+            continue
+
+        if _is_sensitive_filename(path):
+            findings.append(
+                PrivacyFinding(
+                    path=rel_posix,
+                    line=0,
+                    rule="sensitive_file",
+                    snippet="[SENSITIVE FILE]",
+                )
+            )
+            continue
+
+        if not _is_scannable_text_file(path):
             continue
 
         try:
@@ -147,28 +201,24 @@ def scan_directory(
             continue
 
         for line_no, raw_line in enumerate(content.splitlines(), start=1):
+            matched_rules: list[str] = []
             for rule_name, pattern in BUILTIN_PATTERNS:
-                match = pattern.search(raw_line)
-                if match:
-                    findings.append(
-                        PrivacyFinding(
-                            path=rel_posix,
-                            line=line_no,
-                            rule=rule_name,
-                            snippet=_mask_snippet(raw_line, match.start(), match.end()),
-                        )
-                    )
+                if pattern.search(raw_line):
+                    matched_rules.append(rule_name)
 
-            lower_line = raw_line.lower()
-            for rule_name, lowered_term in term_checks:
-                idx = lower_line.find(lowered_term)
-                if idx != -1:
+            for rule_name, pattern in term_patterns:
+                if pattern.search(raw_line):
+                    matched_rules.append(rule_name)
+
+            if matched_rules:
+                safe_snippet = _redact_line(raw_line, term_patterns)
+                for rule_name in matched_rules:
                     findings.append(
                         PrivacyFinding(
                             path=rel_posix,
                             line=line_no,
                             rule=rule_name,
-                            snippet=_mask_snippet(raw_line, idx, idx + len(lowered_term)),
+                            snippet=safe_snippet,
                         )
                     )
 

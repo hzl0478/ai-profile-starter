@@ -88,6 +88,81 @@ class CheckPrivacyTests(unittest.TestCase):
             findings = check_privacy.scan_directory(root, mode="public")
             self.assertEqual(findings, [])
 
+    def test_scans_dotenv_and_flags_private_key_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / ".env").write_text(
+                "TOKEN=ghp_1234567890abcdef1234567890abcdef1234\n",
+                encoding="utf-8",
+            )
+            (root / ".env.local").write_text("SECRET=sk-1234567890abcdef1234567890\n", encoding="utf-8")
+            (root / "server.pem").write_text("dummy", encoding="utf-8")
+            (root / "id_rsa").write_text("dummy", encoding="utf-8")
+            findings = check_privacy.scan_directory(root, mode="private")
+            by_path = {(f.path, f.rule) for f in findings}
+            self.assertIn((".env", "secret_token"), by_path)
+            self.assertIn((".env.local", "secret_token"), by_path)
+            self.assertIn(("server.pem", "sensitive_file"), by_path)
+            self.assertIn(("id_rsa", "sensitive_file"), by_path)
+
+    def test_redacts_all_secrets_on_same_line_in_snippet(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            repo = tmp / "repo"
+            repo.mkdir()
+            (repo / "multi.md").write_text(
+                "prefix ALPHA_SECRET middle BETA_SECRET suffix ALPHA_SECRET\n",
+                encoding="utf-8",
+            )
+            bl = tmp / "bl.json"
+            bl.write_text(
+                json.dumps({"common": ["ALPHA_SECRET", "BETA_SECRET"], "public_only": []}),
+                encoding="utf-8",
+            )
+            findings = check_privacy.scan_directory(
+                repo, mode="private", blacklist_path=bl, require_blacklist=True
+            )
+            self.assertGreaterEqual(len(findings), 2)
+            for item in findings:
+                self.assertNotIn("ALPHA_SECRET", item.snippet)
+                self.assertNotIn("BETA_SECRET", item.snippet)
+
+    def test_detects_double_escaped_windows_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            repo = tmp / "repo"
+            repo.mkdir()
+            (repo / "config.json").write_text(
+                '{"path": "C:\\\\Users\\\\TestUser\\\\notes.md"}\n',
+                encoding="utf-8",
+            )
+            bl = tmp / "bl.json"
+            bl.write_text(
+                json.dumps({"common": [], "public_only": ["Users\\TestUser", "C:\\Users\\"]}),
+                encoding="utf-8",
+            )
+            findings = check_privacy.scan_directory(
+                repo, mode="public", blacklist_path=bl, require_blacklist=True
+            )
+            self.assertTrue(any(f.rule == "blacklist:public_only" for f in findings))
+            for item in findings:
+                self.assertNotIn("TestUser", item.snippet)
+
+    def test_detects_contextual_student_id_and_all_github_token_prefixes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "extra.md").write_text(
+                "学号：262040999\n"
+                "t1=ghs_1234567890abcdef1234567890abcdef1234\n"
+                "t2=ghu_1234567890abcdef1234567890abcdef1234\n"
+                "t3=ghr_1234567890abcdef1234567890abcdef1234\n",
+                encoding="utf-8",
+            )
+            findings = check_privacy.scan_directory(root, mode="private")
+            rules = [f.rule for f in findings]
+            self.assertIn("student_id", rules)
+            self.assertEqual(rules.count("secret_token"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
